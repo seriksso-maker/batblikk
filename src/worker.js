@@ -12,11 +12,23 @@ const ALARM_MS = 30 * 1000; // vekker objektet jevnlig så det holder seg i live
 const STALE_MS = 90 * 1000; // ingen data på så lenge = koble til på nytt
 // Øk VERSION ved endringer i AisHub. En kjørende, eldre instans starter seg da på nytt
 // (Cloudflare bytter ikke alltid kode i et objekt som får jevnlige forespørsler).
-const VERSION = 7;
+const VERSION = 8;
 const HUB_NAME = "norge-eu-2";
 const TRACK_MS = 6 * 60 * 60 * 1000; // husk rute 6 timer bakover
 const TRACK_MAX = 400;
 const STATIC_KEYS = ["name", "callsign", "shipType", "destination", "imo", "len", "beam", "draught", "eta"];
+
+// ---- Hvor ofte vi henter fra kildene ----
+// Timeplanen holdes i AisHub (ett felles sted), ikke i hver Worker-instans. Før kunne Cloudflare
+// kjøre flere instanser samtidig, og hver av dem hentet fra kildene på egen klokke.
+const RELAY_READ_MS = 6000;    // Kystverket: les 6 s per tilkobling ...
+const RELAY_EVERY_MS = 15000;  // ... og koble til hvert 15. sekund (før: 4 s hvert 8. sekund)
+const AS_READ_MS = 6000;       // aisstream: lytt 6 s ...
+const AS_EVERY_MS = 20000;     // ... hvert 20. sekund (før: 4 s hvert 12. sekund)
+const AS_BACKOFF_MS = 2 * 60 * 1000;
+const DT_POS_EVERY_MS = 30 * 1000;      // Finland: bare endringer siden sist, hvert 30. sekund
+const DT_META_EVERY_MS = 15 * 60 * 1000; // Finland: navn og type, bare endringer, hvert 15. minutt
+const JOB_LEASE_MS = 25000;    // en jobb som ikke melder tilbake regnes som død etter så lang tid
 
 export class AisHub extends DurableObject {
   constructor(ctx, env) {
@@ -26,6 +38,9 @@ export class AisHub extends DurableObject {
     this.dirty = new Set(); // mmsi med nye navn/typer som ikke er lagret
     this.stats = { version: VERSION, source: "kystverket", connected: false, messages: 0, since: Date.now(), lastData: 0, lastError: null, reconnects: 0, alarms: 0, saved: 0 };
     this.socket = null;
+    // Felles timeplan for innhenting (se planJobs)
+    this.jobs = { relay: { next: 0, busy: 0 }, as: { next: 0, busy: 0 }, dt: { next: 0, busy: 0, posFrom: 0, metaFrom: 0, metaNext: 0 } };
+    this.jobErr = { relay: null, as: null, dt: null };
 
     ctx.blockConcurrencyWhile(async () => {
       const sql = ctx.storage.sql;
@@ -53,10 +68,14 @@ export class AisHub extends DurableObject {
     const url = new URL(request.url);
     // Meldinger som workeren selv har lest fra Kystverket (reserve når objektet ikke når fram selv)
     if (request.method === "POST" && url.pathname === "/ingest") {
-      const msgs = await request.json();
+      const body = await request.json();
+      const msgs = Array.isArray(body) ? body : body.msgs || [];
       for (const m of msgs) this.update(m);
-      this.stats.relayed = (this.stats.relayed || 0) + msgs.length;
-      this.stats.lastRelay = Date.now();
+      if (msgs.length) {
+        this.stats.relayed = (this.stats.relayed || 0) + msgs.length;
+        if (!Array.isArray(body) && body.job === "relay") this.stats.lastRelay = Date.now();
+      }
+      if (!Array.isArray(body) && body.job) this.jobDone(body);
       this.saveStatic();
       return new Response("ok");
     }
@@ -70,7 +89,47 @@ export class AisHub extends DurableObject {
     const cutoff = Date.now() - MAX_AGE_MS;
     const list = [];
     for (const s of this.ships.values()) if (s.seen && s.seen > cutoff) list.push(s);
-    return Response.json({ now: Date.now(), stats: this.stats, ships: list }, { headers: { "Cache-Control": "no-store" } });
+    const plan = url.searchParams.get("plan") ? this.planJobs(url.searchParams.get("as") === "1") : null;
+    const stats = { ...this.stats, relayError: this.jobErr.relay, finlandError: this.jobErr.dt, aisstreamError: this.jobErr.as };
+    return Response.json({ now: Date.now(), stats, plan, ships: list }, { headers: { "Cache-Control": "no-store" } });
+  }
+
+  // Bestemmer hvilke kilder som skal hentes nå. Bare én Worker får hver jobb («lån»),
+  // uansett hvor mange instanser og seere det er.
+  planJobs(hasAsKey) {
+    const now = Date.now(), J = this.jobs, plan = {};
+    const free = (j) => now >= j.next && now > j.busy;
+    const hubLive = this.stats.connected && now - this.stats.lastData < 15000;
+    if (!hubLive && free(J.relay)) {
+      J.relay.busy = now + JOB_LEASE_MS; J.relay.next = now + RELAY_EVERY_MS;
+      plan.relay = { readMs: RELAY_READ_MS };
+    }
+    if (hasAsKey && free(J.as)) {
+      J.as.busy = now + JOB_LEASE_MS; J.as.next = now + AS_EVERY_MS;
+      plan.as = { readMs: AS_READ_MS };
+    }
+    if (free(J.dt)) {
+      J.dt.busy = now + JOB_LEASE_MS; J.dt.next = now + DT_POS_EVERY_MS;
+      // Bare posisjoner som er endret siden forrige henting (med 1 min overlapp). Etter omstart: siste 20 min.
+      plan.dt = { posFrom: J.dt.posFrom || now - MAX_AGE_MS * 2 / 3,
+        metaFrom: now >= J.dt.metaNext ? (J.dt.metaFrom || now - 24 * 3600 * 1000) : null };
+      if (plan.dt.metaFrom) J.dt.metaNext = now + DT_META_EVERY_MS;
+    }
+    this.stats.jobsPlanned = (this.stats.jobsPlanned || 0) + Object.keys(plan).length;
+    return plan;
+  }
+
+  jobDone(r) {
+    const j = this.jobs[r.job];
+    if (!j) return;
+    j.busy = 0;
+    this.jobErr[r.job] = r.error || null;
+    if (r.job === "as" && r.error) j.next = Date.now() + AS_BACKOFF_MS; // nede: prøv igjen om ca. 2 min
+    if (r.job === "dt") {
+      if (r.posAt) j.posFrom = r.posAt - 60 * 1000;
+      if (r.metaAt) j.metaFrom = r.metaAt - 5 * 60 * 1000;
+      else if (r.metaFailed) j.metaNext = Date.now() + 2 * 60 * 1000; // prøv navnelisten igjen om 2 min
+    }
   }
 
   async alarm() {
@@ -187,28 +246,20 @@ export class AisHub extends DurableObject {
 
 // Reserve: workeren leser selv fra Kystverket i noen sekunder og sender meldingene til objektet.
 // Brukes når objektet ikke har fått data selv (noen Cloudflare-steder slipper ikke gjennom).
-const RELAY_READ_MS = 4000;
-const RELAY_EVERY_MS = 8000;
-let lastRelay = 0;
-let relayError = null;
-let relayBusyUntil = 0;
-
-async function relayOnce(env, hub) {
-  try { await relayInner(env, hub); }
-  catch (e) { relayError = String((e && e.message) || e); }
-}
-
-async function relayInner(env, hub) {
-  const sock = connect({ hostname: env.AIS_HOST, port: Number(env.AIS_PORT) });
-  const reader = sock.readable.getReader();
-  const parser = new AisParser();
-  const dec = new TextDecoder("latin1");
+// Hver jobb returnerer { msgs, error }, og resultatet meldes tilbake til AisHub sammen med båtene.
+async function relayOnce(env, readMs) {
   const msgs = [];
-  let buf = "";
-  const timer = new Promise((r) => setTimeout(() => r({ timeout: true }), RELAY_READ_MS));
+  let error = null;
+  let sock, reader;
   try {
+    sock = connect({ hostname: env.AIS_HOST, port: Number(env.AIS_PORT) });
+    reader = sock.readable.getReader();
+    const parser = new AisParser();
+    const dec = new TextDecoder("latin1");
+    let buf = "";
+    const timer = new Promise((r) => setTimeout(() => r({ timeout: true }), readMs));
     const op = await Promise.race([sock.opened.then(() => "ok"), timer]);
-    if (op !== "ok") { relayError = "fikk ikke kontakt med Kystverket"; return; }
+    if (op !== "ok") return { msgs, error: "fikk ikke kontakt med Kystverket" };
     while (true) {
       const res = await Promise.race([reader.read(), timer]);
       if (res.timeout || res.done) break;
@@ -216,17 +267,17 @@ async function relayInner(env, hub) {
       const lines = buf.split(/\r?\n/);
       buf = lines.pop();
       for (const l of lines) {
-        try { const m = parser.parseLine(l); if (m) { m.src = "no"; msgs.push(m); }; } catch {}
+        try { const m = parser.parseLine(l); if (m) { m.src = "no"; msgs.push(m); } } catch {}
       }
     }
   } catch (e) {
-    relayError = String((e && e.message) || e); // neste forsøk kommer ved neste oppdatering
+    error = String((e && e.message) || e);
   } finally {
-    try { reader.releaseLock(); } catch {}
-    try { sock.close(); } catch {}
+    try { reader && reader.releaseLock(); } catch {}
+    try { sock && sock.close(); } catch {}
   }
-  if (msgs.length) { relayError = null; await hub.fetch("https://hub/ingest", { method: "POST", body: JSON.stringify(msgs) }); }
-  else if (!relayError) relayError = "ingen data fra Kystverket på " + RELAY_READ_MS / 1000 + " s";
+  if (!msgs.length && !error) error = "ingen data fra Kystverket på " + readMs / 1000 + " s";
+  return { msgs, error: msgs.length ? null : error };
 }
 
 function hubStub(env) {
@@ -243,11 +294,9 @@ function hubStub(env) {
 }
 
 // ---- Finland: Digitraffic (åpne AIS-data for Østersjøen, lisens CC BY 4.0) ----
+// Spør bare etter det som er endret siden forrige henting («from»), ikke hele listen hver gang.
 const DT = "https://meri.digitraffic.fi/api/ais/v1/";
 const DT_HEADERS = { "Digitraffic-User": "Batblikk", "Accept-Encoding": "gzip", Accept: "application/json" };
-const DT_POS_EVERY_MS = 30 * 1000;
-const DT_META_EVERY_MS = 15 * 60 * 1000;
-let lastDtPos = 0, lastDtMeta = 0, dtBusyUntil = 0, dtError = null;
 
 function dtEta(e) {
   if (!e) return null;
@@ -255,39 +304,42 @@ function dtEta(e) {
   return mo && mo <= 12 && d ? `${p(d)}.${p(mo)}` + (h < 24 ? ` ${p(h)}:${p(mi < 60 ? mi : 0)}` : "") : null;
 }
 
-async function digitrafficOnce(hub) {
-  const now = Date.now();
+async function digitrafficOnce(job) {
   const msgs = [];
+  const report = {};
   try {
-    if (now - lastDtMeta > DT_META_EVERY_MS) {
-      lastDtMeta = now;
-      const vessels = await fetch(DT + "vessels?from=" + (now - 24 * 3600 * 1000), { headers: DT_HEADERS }).then((r) => r.json());
-      for (const v of vessels) {
-        msgs.push({ mmsi: v.mmsi, name: v.name?.trim() || null, callsign: v.callSign || null, shipType: v.shipType ?? null,
-          destination: v.destination?.trim() || null, imo: v.imo || null, src: "fi",
-          len: (v.referencePointA || 0) + (v.referencePointB || 0) || null, beam: (v.referencePointC || 0) + (v.referencePointD || 0) || null,
-          draught: v.draught ? v.draught / 10 : null, eta: dtEta(v.eta) });
-      }
+    if (job.metaFrom) {
+      const at = Date.now();
+      try {
+        const vessels = await fetch(DT + "vessels?from=" + Math.floor(job.metaFrom), { headers: DT_HEADERS }).then((r) => {
+          if (!r.ok) throw new Error("Digitraffic svarte " + r.status); return r.json(); });
+        for (const v of vessels) {
+          msgs.push({ mmsi: v.mmsi, name: v.name?.trim() || null, callsign: v.callSign || null, shipType: v.shipType ?? null,
+            destination: v.destination?.trim() || null, imo: v.imo || null, src: "fi",
+            len: (v.referencePointA || 0) + (v.referencePointB || 0) || null, beam: (v.referencePointC || 0) + (v.referencePointD || 0) || null,
+            draught: v.draught ? v.draught / 10 : null, eta: dtEta(v.eta) });
+        }
+        report.metaAt = at;
+      } catch { report.metaFailed = true; }
     }
-    lastDtPos = now;
-    const pos = await fetch(DT + "locations?from=" + (now - 20 * 60 * 1000), { headers: DT_HEADERS }).then((r) => r.json());
+    const at = Date.now();
+    const r = await fetch(DT + "locations?from=" + Math.floor(job.posFrom), { headers: DT_HEADERS });
+    if (!r.ok) throw new Error("Digitraffic svarte " + r.status);
+    const pos = await r.json();
     for (const f of pos.features || []) {
       const p = f.properties, [lon, lat] = f.geometry.coordinates;
       msgs.push({ mmsi: f.mmsi, lat, lon, sog: p.sog ?? null, cog: p.cog ?? null,
         heading: p.heading === 511 ? null : p.heading ?? null, status: p.navStat ?? null, src: "fi" });
     }
-    dtError = null;
+    report.posAt = at;
   } catch (e) {
-    dtError = String((e && e.message) || e);
+    report.error = String((e && e.message) || e);
   }
-  if (msgs.length) await hub.fetch("https://hub/ingest", { method: "POST", body: JSON.stringify(msgs) });
+  return { msgs, ...report };
 }
 
 // ---- Danmark, Sverige, Storbritannia, Irland, Benelux, Tyskland, Færøyene og Island: aisstream.io (gratis konto, nøkkel lagres som hemmelighet AISSTREAM_KEY) ----
-// Uten nøkkel hoppes dette over. Workeren lytter noen sekunder per oppdatering.
-const AS_READ_MS = 4000;
-const AS_EVERY_MS = 12000;
-let lastAs = 0, asBusyUntil = 0, asError = null;
+// Uten nøkkel hoppes dette over. Workeren lytter noen sekunder per runde.
 const AS_BOXES = [
   [[53.5, 2.5], [59.5, 16.5]],   // Danmark, Skagerrak, Kattegat
   [[55, 10.5], [66, 24.5]],      // Sverige, Østersjøen
@@ -296,13 +348,13 @@ const AS_BOXES = [
   [[61, -25], [67.5, -5]],       // Færøyene og Island
 ];
 
-async function aisstreamOnce(env, hub) {
+async function aisstreamOnce(env, readMs) {
   const msgs = [];
-  let ws;
+  let ws, error = null;
   try {
     const resp = await fetch("https://stream.aisstream.io/v0/stream", { headers: { Upgrade: "websocket" } });
     ws = resp.webSocket;
-    if (!ws) { asError = "aisstream svarte " + resp.status; return; }
+    if (!ws) return { msgs, error: "aisstream svarte " + resp.status };
     ws.accept();
     let raw = 0, closed = null;
     ws.addEventListener("close", (ev) => { closed = `lukket ${ev.code} ${ev.reason || ""}`.trim(); });
@@ -311,7 +363,7 @@ async function aisstreamOnce(env, hub) {
       raw++;
       try {
         const d = JSON.parse(typeof ev.data === "string" ? ev.data : new TextDecoder().decode(ev.data));
-        if (d.error) { asError = String(d.error); return; }
+        if (d.error) { error = String(d.error); return; }
         const md = d.MetaData || {}, mm = d.Message || {};
         const pr = mm.PositionReport || mm.StandardClassBPositionReport || mm.ExtendedClassBPositionReport;
         if (pr) {
@@ -334,16 +386,23 @@ async function aisstreamOnce(env, hub) {
     });
     ws.send(JSON.stringify({ APIKey: env.AISSTREAM_KEY, BoundingBoxes: AS_BOXES,
       FilterMessageTypes: ["PositionReport", "StandardClassBPositionReport", "ExtendedClassBPositionReport", "ShipStaticData"] }));
-    await new Promise((r) => setTimeout(r, AS_READ_MS));
-    if (msgs.length) asError = null;
-    else if (!asError) asError = `ingen data fra aisstream på ${AS_READ_MS / 1000} s (meldinger ${raw}${closed ? ", " + closed : ""})`;
+    await new Promise((r) => setTimeout(r, readMs));
+    if (msgs.length) error = null;
+    else if (!error) error = `ingen data fra aisstream på ${readMs / 1000} s (meldinger ${raw}${closed ? ", " + closed : ""})`;
   } catch (e) {
-    asError = String((e && e.message) || e);
+    error = String((e && e.message) || e);
   } finally {
     try { ws && ws.close(1000, "ferdig"); } catch {}
   }
   const valid = msgs.filter((m) => m.mmsi && (m.lat == null || (Math.abs(m.lat) <= 90 && Math.abs(m.lon) <= 180)));
-  if (valid.length) await hub.fetch("https://hub/ingest", { method: "POST", body: JSON.stringify(valid) });
+  return { msgs: valid, error };
+}
+
+// Kjører én jobb og leverer båtene + resultatet til AisHub i samme kall.
+async function runJob(name, fn, hub) {
+  let res;
+  try { res = await fn(); } catch (e) { res = { msgs: [], error: String((e && e.message) || e) }; }
+  await hub.fetch("https://hub/ingest", { method: "POST", body: JSON.stringify({ job: name, ...res }) });
 }
 
 export default {
@@ -362,6 +421,8 @@ export default {
 };
 
 // ---- Webkameraer ved havner: Windy Webcams API (gratis nøkkel som hemmelighet WINDY_KEY) ----
+const CAM_MEM_MS = 10 * 60 * 1000;
+const camMem = new Map();
 async function webcams(url, env, ctx) {
   if (!env.WINDY_KEY) return Response.json({ error: "ingen nøkkel", webcams: [] });
   const lat = Number(url.searchParams.get("lat")), lon = Number(url.searchParams.get("lon"));
@@ -369,6 +430,9 @@ async function webcams(url, env, ctx) {
   if (!isFinite(lat) || !isFinite(lon)) return Response.json({ error: "mangler posisjon", webcams: [] }, { status: 400 });
   // Rund av så nærliggende forespørsler deler mellomlager
   const key = `https://cache.batblikk/webcams/${lat.toFixed(1)}/${lon.toFixed(1)}/${Math.round(r / 25) * 25}/${url.searchParams.get("cat") || ""}`;
+  // Cloudflares Cache API virker ikke på *.workers.dev-adresser, så vi husker også svaret i minnet.
+  const mem = camMem.get(key);
+  if (mem && Date.now() - mem.at < CAM_MEM_MS) return new Response(mem.body, { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=600" } });
   const cache = caches.default;
   const hit = await cache.match(key);
   if (hit) return hit;
@@ -394,10 +458,19 @@ async function webcams(url, env, ctx) {
     page: w.urls?.detail || `https://www.windy.com/webcams/${w.webcamId}`,
     updated: w.lastUpdatedOn || null,
   })).filter((w) => w.lat != null);
-  const out = Response.json({ total: j.total, webcams: list }, { headers: { "Cache-Control": "public, max-age=600" } });
+  const camBody = JSON.stringify({ total: j.total, webcams: list });
+  camMem.set(key, { at: Date.now(), body: camBody });
+  if (camMem.size > 200) camMem.delete(camMem.keys().next().value);
+  const out = new Response(camBody, { headers: { "Content-Type": "application/json", "Cache-Control": "public, max-age=600" } });
   ctx.waitUntil(cache.put(key, out.clone()));
   return out;
 }
+
+// Kort mellomlager for /api/ships i denne Worker-instansen: mange seere som spør samtidig
+// deler ett svar i stedet for å spørre AisHub hver for seg. Bare ferdig tekst lagres her,
+// aldri en promise (se under).
+const SHIPS_CACHE_MS = 3000;
+let shipsCache = null; // { at, body }
 
 async function handle(request, env, ctx) {
   {
@@ -407,49 +480,38 @@ async function handle(request, env, ctx) {
       return hubStub(env).fetch(request);
     }
     if (url.pathname === "/api/ships") {
+      if (shipsCache && Date.now() - shipsCache.at < SHIPS_CACHE_MS) {
+        return new Response(shipsCache.body, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
+      }
       // Ingen delte promises mellom forespørsler: Cloudflare dropper dem når
       // forespørselen som lagde dem avsluttes, og da ville alle senere kall henge
       // («This promise was created by a request that has since ended»).
-      // I stedet en tidsbegrenset «opptatt»-markør; bare forespørselen som
-      // starter jobben venter på den.
+      // AisHub deler ut jobbene (plan), så bare én forespørsel henter fra hver kilde om gangen.
       const hub = hubStub(env);
-      const now = Date.now();
-      let dtJob = null;
-      if (now - lastDtPos > DT_POS_EVERY_MS && now > dtBusyUntil) {
-        dtBusyUntil = now + 20000;
-        dtJob = digitrafficOnce(hub).catch(() => {}).finally(() => (dtBusyUntil = 0));
-      }
-      const data = await (await hub.fetch(request)).json();
-      const hubLive = data.stats.connected && Date.now() - data.stats.lastData < 15000;
-      let relayJob = null;
-      if (!hubLive && Date.now() - lastRelay > RELAY_EVERY_MS && Date.now() > relayBusyUntil) {
-        lastRelay = Date.now();
-        relayBusyUntil = Date.now() + 15000;
-        relayJob = relayOnce(env, hub).catch(() => {}).finally(() => (relayBusyUntil = 0));
-      }
-      let asJob = null;
-      if (env.AISSTREAM_KEY && Date.now() - lastAs > AS_EVERY_MS && Date.now() > asBusyUntil) {
-        lastAs = Date.now();
-        asBusyUntil = Date.now() + 15000;
-        asJob = aisstreamOnce(env, hub).catch(() => {}).finally(() => {
-          asBusyUntil = 0;
-          if (asError) lastAs = Date.now() + 2 * 60 * 1000 - AS_EVERY_MS; // nede: prøv igjen om ca. 2 min
-        });
-      }
+      const planUrl = new URL(request.url);
+      planUrl.searchParams.set("plan", "1");
+      if (env.AISSTREAM_KEY) planUrl.searchParams.set("as", "1");
+      const data = await (await hub.fetch(planUrl.toString())).json();
+      const plan = data.plan || {};
+      const jobs = [];
+      if (plan.dt) jobs.push(runJob("dt", () => digitrafficOnce(plan.dt), hub));
+      if (plan.relay) jobs.push(runJob("relay", () => relayOnce(env, plan.relay.readMs), hub));
+      if (plan.as) jobs.push(runJob("as", () => aisstreamOnce(env, plan.as.readMs), hub));
       let out = data;
-      // Ikke la svaret vente på innhentingen (Kystverket, aisstream og Finland kan ta 10–25 s til
-      // sammen). Den fortsetter i bakgrunnen, og neste oppdatering fra kartet får de nye båtene.
-      const jobs = [dtJob, relayJob, asJob].filter(Boolean);
+      // Ikke la svaret vente på innhentingen. Den fortsetter i bakgrunnen, og neste
+      // oppdatering fra kartet får de nye båtene.
       if (jobs.length) {
         if (!data.ships || data.ships.length < 50) {
           await Promise.all(jobs); // helt kald start: vent, så kartet ikke står tomt
           out = await (await hub.fetch(request)).json();
         } else ctx.waitUntil(Promise.all(jobs));
       }
-      out.stats.relayError = relayError;
-      out.stats.finlandError = dtError;
-      out.stats.aisstream = env.AISSTREAM_KEY ? (asError || "ok") : "ingen nøkkel";
-      return Response.json(out, { headers: { "Cache-Control": "no-store" } });
+      delete out.plan;
+      out.stats.aisstream = env.AISSTREAM_KEY ? (out.stats.aisstreamError || "ok") : "ingen nøkkel";
+      delete out.stats.aisstreamError;
+      const body = JSON.stringify(out);
+      shipsCache = { at: Date.now(), body };
+      return new Response(body, { headers: { "Content-Type": "application/json", "Cache-Control": "no-store" } });
     }
     return env.ASSETS.fetch(request);
   }

@@ -879,7 +879,19 @@ async function poll() {
   }
 }
 let fails = 0;
-async function loop() { await poll(); setTimeout(loop, 5000); }
+// Henter bare mens fanen/appen er synlig. En glemt fane i bakgrunnen holdt før
+// hele kjeden mot Kystverket, Finland og aisstream i gang døgnet rundt.
+let loopT = 0, lastPoll = 0;
+async function loop() {
+  clearTimeout(loopT); loopT = 0;
+  if (document.hidden) return; // fortsetter når fanen blir synlig igjen
+  lastPoll = Date.now(); await poll();
+  if (!document.hidden && !loopT) loopT = setTimeout(loop, 5000);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) { clearTimeout(loopT); loopT = 0; return; }
+  if (!loopT) loopT = setTimeout(loop, Math.max(0, 5000 - (Date.now() - lastPoll)));
+});
 
 // ---- Live radar: radarskjerm med roterende sveip, ekko som lyser opp og falmer ----
 const radar = { on:false, cv:null, cx:null, raf:0, t0:performance.now(), PERIOD:4000 };
@@ -1114,7 +1126,7 @@ function setWx(on) {
 for (const b of document.querySelectorAll("[data-wx]")) b.addEventListener("click", () => { closeSheets(); setWx(!wx.on); });
 map.on("moveend", () => { if (!wx.on) return; clearTimeout(wx.deb); wx.deb = setTimeout(wxGrid, 500); });
 map.on("click", e => { if (wx.on) wxForecast(e.latlng); });
-setInterval(() => { if (wx.on) { wxGrid(); wxForecast(wx.fcAt); } }, 15 * 60 * 1000);
+setInterval(() => { if (wx.on && !document.hidden) { wxGrid(); wxForecast(wx.fcAt); } }, 15 * 60 * 1000);
 if (store.get("batblikk.wx") === "1") setWx(true);
 
 // ---- Webkameraer ved havner (Windy Webcams via serveren vår, så nøkkelen holdes hemmelig) ----

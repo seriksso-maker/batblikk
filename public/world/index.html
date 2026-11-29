@@ -496,6 +496,7 @@ function renderChips() {
 function updateChip(d) { const b = $("chips").querySelector(`[data-id="${d.id}"]`); if (b) { b.innerHTML = chipHtml(d); b.classList.toggle("err", d.state === "err"); } }
 async function refresh(d) {
   if (d.locked || !enabled.has(d.id)) return;
+  if (document.hidden) return; // hentes igjen når fanen blir synlig (se visibilitychange)
   if (d.minZoom && map.getZoom() < d.minZoom) { d.group.clearLayers(); d.state = "zoom"; d.count = null; updateChip(d); renderSources(); return; }
   d.state = "loading"; updateChip(d);
   try { const n = await d.load(); d.count = n; d.state = "ok"; d.updated = Date.now(); d.error = null; }
