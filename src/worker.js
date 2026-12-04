@@ -188,6 +188,7 @@ export class AisHub extends DurableObject {
 // Reserve: workeren leser selv fra Kystverket i noen sekunder og sender meldingene til objektet.
 // Brukes når objektet ikke har fått data selv (noen Cloudflare-steder slipper ikke gjennom).
 const RELAY_READ_MS = 4000;
+const COLD_WAIT_MS = 6000; // så lenge første svar venter på data når kartet er tomt
 const RELAY_EVERY_MS = 8000;
 let lastRelay = 0;
 let relayError = null;
@@ -261,7 +262,7 @@ async function digitrafficOnce(hub) {
   try {
     if (now - lastDtMeta > DT_META_EVERY_MS) {
       lastDtMeta = now;
-      const vessels = await fetch(DT + "vessels?from=" + (now - 24 * 3600 * 1000), { headers: DT_HEADERS }).then((r) => r.json());
+      const vessels = await fetch(DT + "vessels?from=" + (now - 24 * 3600 * 1000), { headers: DT_HEADERS , signal: AbortSignal.timeout(15000) }).then((r) => r.json());
       for (const v of vessels) {
         msgs.push({ mmsi: v.mmsi, name: v.name?.trim() || null, callsign: v.callSign || null, shipType: v.shipType ?? null,
           destination: v.destination?.trim() || null, imo: v.imo || null, src: "fi",
@@ -270,7 +271,7 @@ async function digitrafficOnce(hub) {
       }
     }
     lastDtPos = now;
-    const pos = await fetch(DT + "locations?from=" + (now - 20 * 60 * 1000), { headers: DT_HEADERS }).then((r) => r.json());
+    const pos = await fetch(DT + "locations?from=" + (now - 20 * 60 * 1000), { headers: DT_HEADERS , signal: AbortSignal.timeout(15000) }).then((r) => r.json());
     for (const f of pos.features || []) {
       const p = f.properties, [lon, lat] = f.geometry.coordinates;
       msgs.push({ mmsi: f.mmsi, lat, lon, sog: p.sog ?? null, cog: p.cog ?? null,
@@ -300,7 +301,7 @@ async function aisstreamOnce(env, hub) {
   const msgs = [];
   let ws;
   try {
-    const resp = await fetch("https://stream.aisstream.io/v0/stream", { headers: { Upgrade: "websocket" } });
+    const resp = await fetch("https://stream.aisstream.io/v0/stream", { headers: { Upgrade: "websocket" }, signal: AbortSignal.timeout(8000) });
     ws = resp.webSocket;
     if (!ws) { asError = "aisstream svarte " + resp.status; return; }
     ws.accept();
@@ -441,10 +442,15 @@ async function handle(request, env, ctx) {
       // sammen). Den fortsetter i bakgrunnen, og neste oppdatering fra kartet får de nye båtene.
       const jobs = [dtJob, relayJob, asJob].filter(Boolean);
       if (jobs.length) {
+        const all = Promise.all(jobs);
+        ctx.waitUntil(all);
         if (!data.ships || data.ships.length < 50) {
-          await Promise.all(jobs); // helt kald start: vent, så kartet ikke står tomt
+          // Kald start: vent litt så kartet ikke står tomt, men aldri lenger enn COLD_WAIT_MS.
+          // Før ventet vi på alle kildene (kunne ta 30–45 s), og første åpning så ut til å henge
+          // på «Kobler til …» til man lastet siden på nytt.
+          await Promise.race([all, new Promise((r) => setTimeout(r, COLD_WAIT_MS))]);
           out = await (await hub.fetch(request)).json();
-        } else ctx.waitUntil(Promise.all(jobs));
+        }
       }
       out.stats.relayError = relayError;
       out.stats.finlandError = dtError;
