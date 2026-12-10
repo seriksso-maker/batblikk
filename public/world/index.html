@@ -120,6 +120,17 @@ body.g3d #hint{display:none}
 .lbl{background:none;border:0;box-shadow:none;color:var(--fg);font:600 11px var(--f-mono);text-shadow:0 0 3px #000,0 0 6px #000;padding:0}
 .lbl::before{display:none}
 .ico{background:none;border:0}
+/* Apper */
+.brand{border:0;background:none;padding:0;text-align:left;cursor:pointer;color:inherit}
+.brand b::after{content:" ▾";font-size:12px;color:var(--mute);letter-spacing:0}
+.applist{display:grid;gap:8px}
+.app{display:flex;align-items:center;gap:12px;padding:10px 12px;border-radius:12px;border:1px solid var(--line);background:var(--panel);color:var(--fg);text-decoration:none}
+.app:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.app .ic{flex:none;width:40px;height:40px;border-radius:10px;display:grid;place-items:center;background:#0a1830}
+.app .ic svg{width:24px;height:24px}
+.app b{display:block;font:700 16px var(--f-disp);letter-spacing:.04em}
+.app small{display:block;color:var(--mute);font-size:13px}
+.app .go{margin-left:auto;color:var(--mute);font-size:20px}
 @media (prefers-reduced-motion:reduce){.dot{animation:none}.sheet,#toast{transition:none}}
 </style>
 </head>
@@ -129,7 +140,7 @@ body.g3d #hint{display:none}
 <div id="gload" hidden>Laster jordkloden …</div>
 
 <div id="hud">
-  <div class="brand"><b>WORLD<span>PULS</span> LIVE</b><small><span class="dot" id="live"></span><span id="clock">--:--:-- UTC</span></small></div>
+  <button class="brand" id="bApps" aria-label="Åpne apper"><b>WORLD<span>PULS</span> LIVE</b><small><span class="dot" id="live"></span><span id="clock">--:--:-- UTC</span></small></button>
   <div class="sp"></div>
   <button class="ib txt" id="bMode" aria-label="Bytt mellom 3D-jordklode og flatt kart">2D</button>
   <button class="ib" id="bAlerts" aria-label="Vis hendelser"><svg viewBox="0 0 24 24"><path d="M6 8a6 6 0 1 1 12 0c0 7 3 9 3 9H3s3-2 3-9"/><path d="M10.3 21a1.94 1.94 0 0 0 3.4 0"/></svg><span class="badge" id="nAlerts" hidden>0</span></button>
@@ -155,6 +166,16 @@ body.g3d #hint{display:none}
 <section class="sheet" id="sInfo" aria-label="Detaljer">
   <header><h2 id="infoT">Detaljer</h2><span class="sp"></span><button class="close" data-close aria-label="Lukk">×</button></header>
   <div class="body leaflet-popup-content" id="infoB"></div>
+</section>
+<section class="sheet" id="sApps" aria-label="Apper">
+  <header><h2>Apper</h2><span class="sp"></span><button class="close" data-close aria-label="Lukk">×</button></header>
+  <div class="body applist">
+    <a class="app" href="https://seriksso-maker.github.io/flyradar/"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="#5a9bff" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M17.8 19.2 16 11l3.5-3.5C21 6 21.5 4 21 3c-1-.5-3 0-4.5 1.5L13 8 4.8 6.2c-.5-.1-.9.1-1.1.5l-.3.5c-.2.5-.1 1 .3 1.3L9 12l-2 3H4l-1 1 3 2 2 3 1-1v-3l3-2 3.5 5.3c.3.4.8.5 1.3.3l.5-.2c.4-.3.6-.7.5-1.2z"/></svg></span><span><b>SkyPulse</b><small>Flytrafikk i sanntid</small></span><span class="go">›</span></a>
+    <a class="app" href="../"><span class="ic"><svg viewBox="0 0 24 24" fill="none" stroke="#5fe3cc" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M2 20c2 1 4 1 6 0s4-1 6 0 4 1 6 0"/><path d="M4 17 3 13h18l-2 4"/><path d="M12 13V4l5 9"/></svg></span><span><b>SeaPulse</b><small>Skipstrafikk i sanntid</small></span><span class="go">›</span></a>
+    <a class="app" href="https://seriksso-maker.github.io/vaerappen/"><span class="ic"><img src="../vaer-icon.png" alt="" width="40" height="40" style="width:40px;height:40px;border-radius:10px"></span><span><b>Sjekk været</b><small>Snittet av åtte værvarsler</small></span><span class="go">›</span></a>
+    <a class="app" href="https://claude.ai/artifact/Ue4Vj9bVSqE61Na1k5bTx3" target="_blank" rel="noopener"><span class="ic" style="background:#16171a"><svg viewBox="0 0 24 24" aria-hidden="true"><rect x="2.5" y="6" width="19" height="12" rx="2" fill="none" stroke="#ff5a3c" stroke-width="1.6"/><rect x="5" y="9" width="6" height="6" rx="1" fill="#3a86cf"/><rect x="12.5" y="9" width="6.5" height="6" rx="1" fill="#3f9a6d"/><path d="M11.75 3.5v17" stroke="#ff5a3c" stroke-width="1.6" stroke-linecap="round"/></svg></span><span><b>FramePulse</b><small>Klipp drone- og GoPro-film til Reels og YouTube</small></span><span class="go">↗</span></a>
+  </div>
+  <p class="note" style="padding:0 16px 16px">FramePulse åpnes i Claude, der klippeassistenten fungerer. Filmene blir på telefonen eller maskinen din.</p>
 </section>
 <section class="sheet" id="sSrc" aria-label="Datakilder">
   <header><h2>Datakilder</h2><span class="sp"></span><button class="close" data-close aria-label="Lukk">×</button></header>
@@ -531,6 +552,7 @@ function openSheet(id) { closeSheets(); $(id).classList.add("open"); if (id === 
 function closeSheets() { document.querySelectorAll(".sheet.open").forEach(s => s.classList.remove("open")); }
 document.querySelectorAll("[data-close]").forEach(b => b.onclick = closeSheets);
 $("bAlerts").onclick = () => $("sAlerts").classList.contains("open") ? closeSheets() : openSheet("sAlerts");
+$("bApps").onclick = () => $("sApps").classList.contains("open") ? closeSheets() : openSheet("sApps");
 $("bSrc").onclick = () => $("sSrc").classList.contains("open") ? closeSheets() : openSheet("sSrc");
 map.on("click", closeSheets);
 document.addEventListener("keydown", e => { if (e.key === "Escape") closeSheets(); });
